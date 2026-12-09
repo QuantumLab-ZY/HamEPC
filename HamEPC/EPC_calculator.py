@@ -221,9 +221,16 @@ class EPC_calculator(object):
             #     g_long(k, q, n->m, nu) = A_nu(q) * <psi_{m,k+q}|psi_{n,k}>
             # valid at LRC_taylor_order == 0 only, where the Ewald G sum holds no
             # electronic quantity and the overlap no G.  First order adds i(q+G).P(k),
-            # which makes the electronic factor G-dependent and invalidates both caches;
-            # it falls back to _dipole_correction_mat.
-            self._lrc_cacheable = (self.LRC_taylor_order == 0)
+            # which makes the electronic factor G-dependent and invalidates both caches.
+            # Otherwise (order 1, or e^{iQ.r} expanded about the bra atom, 'atom') the term is
+            # sum_K coef_K(q) elec_K(k, k+q): coef cached per q, elec per k (_lrc_general).
+            self.LRC_expansion_center = str(self.LRC_expansion_center).lower()
+            if self.LRC_expansion_center not in ('origin', 'atom'):
+                raise ValueError("LRC_expansion_center must be 'origin' or 'atom'")
+            self._lrc_cacheable = (self.LRC_taylor_order == 0 and self.LRC_expansion_center == 'origin')
+            self._lrc_general = not self._lrc_cacheable
+            if self._lrc_general:
+                self._lrc_setup_orbital_atoms()
             if self.LRC_taylor_order == 1:
                 # The position-operator matrix elements are optional in the graph data; say so
                 # instead of failing with an AttributeError inside _P_cell_prepare.
@@ -232,11 +239,20 @@ class EPC_calculator(object):
                         "LRC_taylor_order == 1 needs the position-operator matrix elements "
                         "Pon and Poff in the graph data, and they are not present.  Set "
                         "LRC_taylor_order to 0, or regenerate the graph data with them.")
-                self.graph_data.P_cell = self._P_cell_prepare()
+                # Pon/Poff: OpenMX OLPpo, <phi_i(0)| r - tau_i |phi_j(R)> (bohr); 'origin' adds tau_i S.
+                P_rel = self._P_cell_prepare() # (ncells, norbs, norbs, 3)
+                if self.LRC_expansion_center == 'origin':
+                    tau_orb = self.graph_data.pos[self._orb_atom] # (norbs, 3)
+                    self.graph_data.P_cell = P_rel + tau_orb[None, :, None, :] * self.graph_data.S_cell[..., None]
+                else:
+                    self.graph_data.P_cell = P_rel
+            _C = 1 if self.LRC_taylor_order == 0 else 4
+            self._lrc_K = _C if self.LRC_expansion_center == 'origin' else _C * self.natoms_uc_lrc
             # 4 * alpha
             self.ewald_param = 4.0 * Hamcts.EWALD_SCALE * np.power(Hamcts.TWOPI / np.linalg.norm(self.graph_data.latt[0]), 2)
         else:
             self._lrc_cacheable = True
+            self._lrc_general = False
         
     def _initial_basic(self):
         if not (os.path.isfile(self.graph_data_path_uc) and os.access(self.graph_data_path_uc, os.R_OK)):
@@ -987,6 +1003,8 @@ class EPC_calculator(object):
         Returns:
             ret: scalar
         """
+        if getattr(self, 'LRC_expansion_center', 'origin') == 'atom':
+            return self._dipole_correction_atom(wave_coe_tp, k_vec, q_vec, ph_prefac, phon_vec)
         if self.LRC_taylor_order == 0:
             # qG_vec_cart in bohr^{-1}
             qG_vec_cart, exp_inner_term = self._get_LRC_ewald_G(q_vec)
@@ -1012,6 +1030,25 @@ class EPC_calculator(object):
             temp4 = (temp3*sum_r[None,:]).sum(-1) # shape: (natoms, )
             ret = Hamcts.JFOURPI * (temp4 * ph_prefac).sum() / self.volume_uc
         return ret
+
+    def _dipole_correction_atom(self, wave_coe_tp, k_vec, q_vec, ph_prefac, phon_vec):
+        """Per-element long-range term with e^{iQ.r} expanded about the bra-orbital atom:
+        e^{iQ.tau_i} [S + iQ.P_rel (order 1)].  Used by the per-element callers (cal_mode
+        'epc' path, MRTA, save-memory); the mobility ERTA paths use the cached _lrc_corr,
+        which gives the same number."""
+        qG, eit = self._get_LRC_ewald_G(q_vec) # bohr^{-1}
+        phase = np.exp(Hamcts.JTWOPI*np.sum(self.graph_data.nbr_shift_of_cell*k_vec[None,:], axis=-1))
+        SK = np.einsum('n, nij->ij', phase, self.graph_data.S_cell)
+        E = np.exp(1.0j*np.einsum('ga, ia->ig', qG, self.graph_data.pos[self._orb_atom])) # (norbs, ngs)
+        sum_r = np.einsum('ig, i->g', E, np.sum(wave_coe_tp*SK, axis=1)) # (ngs,)
+        if self.LRC_taylor_order == 1:
+            PK = np.einsum('n, nijx->ijx', phase, self.graph_data.P_cell) # P_cell = P_rel for 'atom'
+            sum_r = sum_r + 1.0j*np.einsum('ig, ix, gx->g', E, np.einsum('ij, ijx->ix', wave_coe_tp, PK), qG)
+        atomic_phase = np.exp(-1.0j*np.einsum('ga, ka->kg', qG, self.graph_data.pos)) # (natoms, ngs)
+        temp1 = np.einsum('gi, kij, kj->kg', qG, self.BECs, phon_vec)
+        temp2 = np.exp(-eit / self.ewald_param) / eit
+        temp3 = temp1 * temp2[None,:] * atomic_phase
+        return Hamcts.JFOURPI * np.einsum('kg, k, g->', temp3, ph_prefac, sum_r) / self.volume_uc
 
     def _dipole_correction_mat(self, ibnd, wave_k, wave_kpq, k_vec, q_vec, factor_all,
                                phvec_wap, freq):
@@ -1047,6 +1084,81 @@ class EPC_calculator(object):
                 out[jbnd, imode] = self._dipole_correction(
                     tmp1, k_vec, q_vec, factor_all[imode], phvec_wap[imode])
         return out
+
+    def _lrc_setup_orbital_atoms(self):
+        """Atom index of every orbital in the masked (norbs) layout of S_cell / H_cell.
+
+        Built by pushing a per-atom marker through build_sparse_matrix, so it follows
+        exactly the same masking and ordering as S_cell."""
+        natoms = len(self.graph_data.species)
+        nao = self.nao_max
+        on = np.zeros((natoms, nao, nao))
+        for a in range(natoms):
+            on[a] = (a + 1) * np.eye(nao)
+        off = np.zeros((self.graph_data.edge_index.shape[1], nao, nao))
+        Mk, _, _, cmap, _ = build_sparse_matrix(self.graph_data.species, self.graph_data.cell_shift, nao,
+                                                on, off, self.graph_data.edge_index, Ham_type=self.Ham_type)
+        orb_atom = np.rint(np.diag(Mk[cmap[(0, 0, 0)]])).astype(int) - 1
+        if np.any(orb_atom < 0) or np.any(np.diff(orb_atom) < 0):
+            raise RuntimeError('orbital -> atom map is not contiguous; cannot segment by atom')
+        self._orb_atom = orb_atom
+        self._orb_atom_start = np.searchsorted(orb_atom, np.arange(natoms))
+        self.natoms_uc_lrc = natoms
+
+    def _lrc_q_coeffs(self, q, freq, phon_vec_q):
+        """Ewald coefficients coef[nu, K] of one q point (generalised long-range term).
+
+        origin: K = c                      with c in (S, P_x, P_y, P_z)[:C]
+        atom  : K = a * C + c              (bra atom a)
+        Weights: S -> 1, P_x -> Q_x (the factor i is in the electronic part), and for
+        'atom' an extra e^{iQ.tau_a}.  Branches below phonon_cutoff are left at zero, as in
+        the production A_qm."""
+        nmodes = len(freq)
+        out = np.zeros((nmodes, self._lrc_K), dtype=complex)
+        valid = freq >= self.phonon_cutoff
+        if not np.any(valid):
+            return out
+        qG, eit = self._get_LRC_ewald_G(q) # (ngs, 3) bohr^-1
+        pos = self.graph_data.pos
+        atomic_phase_G = np.exp(-1.0j*np.einsum('ga, ka->kg', qG, pos)) # (natoms, ngs)
+        temp2 = np.exp(-eit / self.ewald_param) / eit
+        atomic_phase = np.exp(Hamcts.JTWOPI*np.sum(pos*q[None, :], axis=-1))
+        phv = atomic_phase[None, :, None] * phon_vec_q[valid] # (nv, natoms, 3)
+        temp1 = np.einsum('gi, kij, mkj->mkg', qG, self.BECs, phv)
+        temp3 = temp1 * temp2[None, None, :] * atomic_phase_G[None, :, :]
+        factor = 1.0 / np.sqrt(2.0 * self.atomic_mass[None, :] * np.abs(freq[valid][:, None]))
+        Cg = Hamcts.JFOURPI * np.einsum('mkg, mk->mg', temp3, factor) / self.volume_uc # (nv, ngs)
+        W = [np.ones(len(qG))]
+        if self.LRC_taylor_order == 1:
+            W += [qG[:, 0], qG[:, 1], qG[:, 2]]
+        W = np.stack(W) # (C, ngs)
+        if self.LRC_expansion_center == 'origin':
+            out[valid] = Cg @ W.T
+        else:
+            E = np.exp(1.0j*np.einsum('ga, ka->kg', qG, pos)) # (natoms, ngs): e^{iQ.tau_a}
+            out[valid] = np.einsum('mg, ag, cg->mac', Cg, E, W).reshape(int(valid.sum()), -1)
+        return out
+
+    def _lrc_k_cache(self, k_vec, wave_k, SK):
+        """Per-k electronic cache M[c] = O_c(k) . wave_k^T, O = (S, iP_x, iP_y, iP_z)[:C]."""
+        wT = wave_k.T
+        Sw = SK @ wT
+        if self.LRC_taylor_order == 0:
+            return Sw[None]
+        ph = np.exp(Hamcts.JTWOPI*np.sum(self.graph_data.nbr_shift_of_cell*k_vec[None, :], axis=-1))
+        PK = np.einsum('n, nijx->xij', ph, self.graph_data.P_cell) # (3, norbs, norbs)
+        return np.concatenate([Sw[None], 1.0j*np.matmul(PK, wT)], axis=0) # (4, norbs, nbands)
+
+    def _lrc_corr(self, wave_kpq, M, coef):
+        """Long-range coupling corr[jbnd, ibnd, nu] from the k cache M and the q coefficients."""
+        X = np.conj(wave_kpq) # (nbj, norbs)
+        if self.LRC_expansion_center == 'origin':
+            elec = np.matmul(X[None], M) # (C, nbj, nbi)
+        else:
+            Y = X[None, :, :, None] * M[:, None, :, :] # (C, j, o, i)
+            Ya = np.add.reduceat(Y, self._orb_atom_start, axis=2) # (C, j, a, i)
+            elec = Ya.transpose(2, 0, 1, 3).reshape(-1, X.shape[0], M.shape[-1]) # (a*C, j, i)
+        return np.einsum('mK, Kji->jim', coef, elec)
 
     def _get_LRC_ewald_G(self, q_vec_cart:np.ndarray):
         # move q_vec to 1BZ
@@ -1799,10 +1911,14 @@ class EPC_calculator(object):
         _aq_cum = np.cumsum(_aq_counts)
         _aq_lo = int(_aq_cum[k_group_id] - _aq_counts[k_group_id])
         _aq_hi = int(_aq_cum[k_group_id])
-        _A_local = np.zeros((_aq_hi - _aq_lo, nmodes), dtype=complex)
+        _A_local = (np.zeros((_aq_hi - _aq_lo, nmodes, self._lrc_K), dtype=complex) if self._lrc_general
+                    else np.zeros((_aq_hi - _aq_lo, nmodes), dtype=complex))
         for _aj in range(_aq_hi - _aq_lo):
             iq = _aq_lo + _aj
             if not corr_mask[iq]:
+                continue
+            if self._lrc_general:
+                _A_local[_aj] = self._lrc_q_coeffs(q_grid_group[iq], freq_grid[iq], phon_vecs[iq])
                 continue
             q = q_grid_group[iq]
             freq = freq_grid[iq]
@@ -1825,7 +1941,7 @@ class EPC_calculator(object):
                 A_qm[valid_modes] = Hamcts.JFOURPI * np.einsum('mkg, mk->m', temp3_all, factor_all) / self.volume_uc
             _A_local[_aj] = A_qm
         A_qm_cache = (np.concatenate(comm_k.allgather(_A_local), axis=0)
-                      if nqs_group else np.zeros((0, nmodes), dtype=complex))
+                      if nqs_group else np.zeros((0,) + _A_local.shape[1:], dtype=complex))
 
         # Only the cells that survive the cell cut ever enter the phase factors.
         nbr_shift_cut = self.nbr_shift_of_cell_sc[self.cell_cut_list]   # (ncells_cut, 3)
@@ -1878,6 +1994,7 @@ class EPC_calculator(object):
                 # S(k) enters only through conj(wave_kpq) . S(k) . wave_k^T and both depend
                 # on k alone, so fold wave_k in here rather than per band pair.
                 _Sw_k = SK_k @ wave_k.T # (norbs, nbands)
+                _Mk = self._lrc_k_cache(k, wave_k, SK_k) if self._lrc_general else None
                 kpq_all = k + q_grid_group                            # (nqs_group, 3)
                 # k+q states and cell phases are evaluated in batches instead of one q at a time:
                 # the diagonalisation is batched over the chunk, only the bands in band_indice are
@@ -1922,6 +2039,8 @@ class EPC_calculator(object):
                         if apply_correction_for_this_q and self._lrc_cacheable:
                             sum_r_all = np.conj(wave_kpq) @ _Sw_k # (nbands, nbands)
                             A_qm = A_qm_cache[iq]
+                        elif apply_correction_for_this_q and self._lrc_general:
+                            corr_all = self._lrc_corr(wave_kpq, _Mk, A_qm_cache[iq]) # (jbnd, ibnd, nmodes)
                         for ibnd in range(nbands):
                             if skip_mask[ibnd]:
                                 continue
@@ -1940,6 +2059,8 @@ class EPC_calculator(object):
                                 # |g_short + g_corr|^2 and can never come out negative.
                                 if self._lrc_cacheable:
                                     epc_mat = epc_mat + A_qm[None, :] * sum_r_all[:, ibnd, None]
+                                elif self._lrc_general:
+                                    epc_mat = epc_mat + corr_all[:, ibnd, :]
                                 else:
                                     epc_mat = epc_mat + self._dipole_correction_mat(
                                         ibnd, wave_k, wave_kpq, k, q, factor_all, phvec_wap, freq)
@@ -2341,6 +2462,9 @@ class EPC_calculator(object):
         for iq in q_active:
             q = q_grid_group[iq]
             freq = freq_grid[iq]
+            if self._lrc_general:
+                A_qm_cache[int(iq)] = self._lrc_q_coeffs(q, freq, phon_vecs[iq]) # (nmodes, K)
+                continue
             qG_vec_cart, exp_inner_term = self._get_LRC_ewald_G(q)
             # Quantities shared by every branch.
             atomic_phase_G = np.exp(-1.0j*np.einsum('ga, ka->kg', qG_vec_cart, self.graph_data.pos)) # (natoms, ngs)
@@ -2385,11 +2509,14 @@ class EPC_calculator(object):
         # once per k instead.  That is nbands/norbs of the memory and leaves a
         # (nbands, norbs) @ (norbs, nbands) product per pair.
         _Sw_k = np.empty((n_my, self.norbs, nbands), dtype=np.complex128)
+        _Mk_all = ([None] * n_my) if self._lrc_general else None
         for _i_k in range(n_my):
             _ph_uc = np.exp(Hamcts.JTWOPI*np.sum(
                 self.graph_data.nbr_shift_of_cell*k_grid_my[_i_k][None,:], axis=-1))
             _SK = np.einsum('n, nij->ij', _ph_uc, self.graph_data.S_cell) # (norbs, norbs)
             _Sw_k[_i_k] = _SK @ active_waves[_i_k].T
+            if self._lrc_general:
+                _Mk_all[_i_k] = self._lrc_k_cache(k_grid_my[_i_k], active_waves[_i_k], _SK)
             del _SK
         for _iq_count, iq in enumerate(q_active):
             q = q_grid_group[iq]
@@ -2397,7 +2524,7 @@ class EPC_calculator(object):
             bose_qvs = bose_weight(freq, self.temperature)
             if self._lrc_cacheable:
                 A_qm2 = np.abs(A_qm_cache[iq]) ** 2
-            else:
+            elif not self._lrc_general:
                 # The per-(band pair, branch) fallback needs the phonon quantities that the
                 # cached path folds into A_qm once per q.
                 _at_ph = np.exp(Hamcts.JTWOPI*np.sum(self.graph_data.pos*q[None,:], axis=-1))
@@ -2432,6 +2559,10 @@ class EPC_calculator(object):
                         sum_r_all = np.conj(wave_kpq) @ _Sw_k[i_loc] # (nbands, nbands)
                         # |g|^2 for every (ibnd, jbnd, imode) at once
                         g2_all = (np.abs(sum_r_all.T) ** 2)[:, :, None] * A_qm2[None, None, :]
+                    elif self._lrc_general:
+                        # Generalised cached long-range term (first order and/or atom-centred).
+                        _corr = self._lrc_corr(wave_kpq, _Mk_all[i_loc], A_qm_cache[iq]) # (j, i, nu)
+                        g2_all = np.abs(_corr.transpose(1, 0, 2)) ** 2
                     else:
                         # First order does not factorise, so neither cache applies: evaluate
                         # the correction per (band pair, branch) as before.
@@ -2674,10 +2805,14 @@ class EPC_calculator(object):
         _aq_cum = np.cumsum(_aq_counts)
         _aq_lo = int(_aq_cum[k_group_id] - _aq_counts[k_group_id])
         _aq_hi = int(_aq_cum[k_group_id])
-        _A_local = np.zeros((_aq_hi - _aq_lo, nmodes), dtype=complex)
+        _A_local = (np.zeros((_aq_hi - _aq_lo, nmodes, self._lrc_K), dtype=complex) if self._lrc_general
+                    else np.zeros((_aq_hi - _aq_lo, nmodes), dtype=complex))
         for _aj in range(_aq_hi - _aq_lo):
             iq = _aq_lo + _aj
             if not corr_mask[iq]:
+                continue
+            if self._lrc_general:
+                _A_local[_aj] = self._lrc_q_coeffs(q_grid_group[iq], freq_grid[iq], phon_vecs[iq])
                 continue
             q = q_grid_group[iq]
             freq = freq_grid[iq]
@@ -2700,7 +2835,7 @@ class EPC_calculator(object):
                 A_qm[valid_modes] = Hamcts.JFOURPI * np.einsum('mkg, mk->m', temp3_all, factor_all) / self.volume_uc
             _A_local[_aj] = A_qm
         A_qm_cache = (np.concatenate(comm_k.allgather(_A_local), axis=0)
-                      if nqs_group else np.zeros((0, nmodes), dtype=complex))
+                      if nqs_group else np.zeros((0,) + _A_local.shape[1:], dtype=complex))
 
         # Only the cells that survive the cell cut ever enter the phase factors.
         nbr_shift_cut = self.nbr_shift_of_cell_sc[self.cell_cut_list]   # (ncells_cut, 3)
@@ -2753,6 +2888,7 @@ class EPC_calculator(object):
                 # S(k) enters only through conj(wave_kpq) . S(k) . wave_k^T and both depend
                 # on k alone, so fold wave_k in here rather than per band pair.
                 _Sw_k = SK_k @ wave_k.T # (norbs, nbands)
+                _Mk = self._lrc_k_cache(k, wave_k, SK_k) if self._lrc_general else None
                 kpq_all = k + q_grid_group                            # (nqs_group, 3)
                 # k+q states and cell phases are evaluated in batches instead of one q at a time:
                 # the diagonalisation is batched over the chunk, only the bands in band_indice are
@@ -2797,6 +2933,8 @@ class EPC_calculator(object):
                         if apply_correction_for_this_q and self._lrc_cacheable:
                             sum_r_all = np.conj(wave_kpq) @ _Sw_k # (nbands, nbands)
                             A_qm = A_qm_cache[iq]
+                        elif apply_correction_for_this_q and self._lrc_general:
+                            corr_all = self._lrc_corr(wave_kpq, _Mk, A_qm_cache[iq]) # (jbnd, ibnd, nmodes)
                         for ibnd in range(nbands):
                             if skip_mask[ibnd]:
                                 continue
@@ -2814,6 +2952,8 @@ class EPC_calculator(object):
                                 if self._lrc_cacheable:
                                     # epc_corr[j,m] = A_qm[m] * sum_r_all[j, ibnd]
                                     epc_corr_mat = A_qm[None, :] * sum_r_all[:, ibnd, None] # (nbands, nmodes)
+                                elif self._lrc_general:
+                                    epc_corr_mat = corr_all[:, ibnd, :]
                                 else:
                                     epc_corr_mat = self._dipole_correction_mat(
                                         ibnd, wave_k, wave_kpq, k, q, factor_all, phvec_wap, freq)

@@ -287,6 +287,7 @@ default_parameters:dict[str, dict[str, Any]] = {
         'mat_info_rc_path': "./mat_info_rc.npy",
         'cell_range_cut': [2,2,2],
         'LRC_taylor_order': 0,
+        'LRC_expansion_center': 'origin', # 'origin' | 'atom': centre of the e^{iQ.r} expansion
     },
     'transport': {
         'k_size': [32,32,32],
